@@ -1,0 +1,72 @@
+name: Crystal Android debug check
+on:
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: crystal-android-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'Pashamin/Crystal' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'Pashamin' &&
+      github.triggering_actor == 'Pashamin'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Fetch private source
+        shell: bash
+        env:
+          SOURCE_KEY: ${{ secrets.CRYSTAL_SOURCE_DEPLOY_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          if [[ -z "$SOURCE_KEY" || "${RUNNER_DEBUG:-0}" == "1" ]]; then
+            echo 'Check source access and disable debug logging.'
+            exit 1
+          fi
+          exec >/dev/null 2>&1
+          key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX")
+          trap 'rm -f -- "$key" "$key.hosts"' EXIT
+          printf '%s\n' "$SOURCE_KEY" >"$key"
+          unset SOURCE_KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$key.hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$key.hosts"
+          git clone \
+            --depth 1 --single-branch --no-tags --branch main \
+            git@github.com:Pashamin/Crystal-Source.git "$RUNNER_TEMP/source"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          cd "$RUNNER_TEMP/source"
+          npm ci --no-fund --no-audit
+
+      - name: Prepare Android assets
+        shell: bash
+        env:
+          VITE_LOGIN_WORKER_URL: https://crystal-login.card-corporation2023.workers.dev
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          cd "$RUNNER_TEMP/source"
+          npm run android:sync
+
+      - name: Build and verify debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          cd "$RUNNER_TEMP/source/android"
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          bash gradlew --no-daemon --no-build-cache :app:assembleDebug
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          "$signer" verify "$apk"
