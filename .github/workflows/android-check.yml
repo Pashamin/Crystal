@@ -1,10 +1,10 @@
-name: Crystal Android debug check
+name: Crystal Android APK + Windows EXE
 on:
   workflow_dispatch:
 
 permissions: {}
 concurrency:
-  group: crystal-android-check
+  group: crystal-client-check
   cancel-in-progress: false
 
 jobs:
@@ -14,8 +14,19 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.actor == 'Pashamin' &&
       github.triggering_actor == 'Pashamin'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Android APK
+            runner: ubuntu-24.04
+          - platform: Windows EXE
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      VITE_LOGIN_WORKER_URL: https://crystal-login.card-corporation2023.workers.dev
     steps:
       - name: Fetch private source
         shell: bash
@@ -30,28 +41,31 @@ jobs:
             exit 1
           fi
           exec >/dev/null 2>&1
-          key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX")
+          temp="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            temp=$(cygpath -u "$temp")
+          fi
+          key=$(mktemp "$temp/key.XXXXXXXX")
           trap 'rm -f -- "$key" "$key.hosts"' EXIT
           printf '%s\n' "$SOURCE_KEY" >"$key"
           unset SOURCE_KEY
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$key.hosts"
-          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$key.hosts"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$key.hosts'"
           git clone \
             --depth 1 --single-branch --no-tags --branch main \
-            git@github.com:Pashamin/Crystal-Source.git "$RUNNER_TEMP/source"
+            git@github.com:Pashamin/Crystal-Source.git "$temp/source"
 
       - name: Install dependencies
         shell: bash
+        working-directory: ${{ runner.temp }}/source
         run: |
           set -euo pipefail
           exec >/dev/null 2>&1
-          cd "$RUNNER_TEMP/source"
           npm ci --no-fund --no-audit
 
       - name: Prepare Android assets
+        if: runner.os == 'Linux'
         shell: bash
-        env:
-          VITE_LOGIN_WORKER_URL: https://crystal-login.card-corporation2023.workers.dev
         run: |
           set -euo pipefail
           exec >/dev/null 2>&1
@@ -59,6 +73,7 @@ jobs:
           npm run android:sync
 
       - name: Build and verify debug APK
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -70,3 +85,25 @@ jobs:
           test -s "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
           "$signer" verify "$apk"
+
+      - name: Build Windows x64 installer
+        if: runner.os == 'Windows'
+        working-directory: ${{ runner.temp }}/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          npm exec --offline -- tauri build --bundles nsis
+
+      - name: Verify Windows installer
+        if: runner.os == 'Windows'
+        working-directory: ${{ runner.temp }}/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          shopt -s nullglob
+          installers=(src-tauri/target/release/bundle/nsis/*-setup.exe)
+          [[ ${#installers[@]} == 1 ]]
+          test -s "${installers[0]}"
+          [[ "$(head -c 2 "${installers[0]}")" == MZ ]]
