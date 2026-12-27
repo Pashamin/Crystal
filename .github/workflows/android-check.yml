@@ -1,6 +1,26 @@
 name: Crystal Android APK + Windows EXE
+run-name: Crystal ${{ inputs.type }} ${{ inputs.version }} · ${{ inputs.title }}
 on:
   workflow_dispatch:
+    inputs:
+      type:
+        type: choice
+        options: [debug, experimental, stable]
+        default: debug
+        required: true
+      version:
+        type: string
+        description: Version (empty for debug from source)
+      title:
+        type: string
+        description: Release title
+      description:
+        type: string
+        description: Release notes (Markdown)
+      verify_only:
+        type: boolean
+        description: Sign APK and check both builds without uploading or publishing
+        default: false
 
 permissions: {}
 concurrency:
@@ -25,9 +45,31 @@ jobs:
             runner: windows-latest
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    outputs:
+      android_source: ${{ steps.android.outputs.source }}
+      windows_source: ${{ steps.windows.outputs.source }}
     env:
+      BUILD_TYPE: ${{ inputs.type }}
+      VERSION: ${{ inputs.version }}
       VITE_LOGIN_WORKER_URL: https://crystal-login.card-corporation2023.workers.dev
     steps:
+      - name: Validate request
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const { type, version, title, description, verify_only } = JSON.parse(require('fs').readFileSync(process.env.GITHUB_EVENT_PATH)).inputs;
+          const valid = /^(0|[1-9]\d?)(\.(0|[1-9]\d?)){2}(\.[1-9]\d?)?$/;
+          if (!['debug','experimental','stable'].includes(type)) process.exit(1);
+          if (type !== 'debug' || version) {
+            if (!valid.test(version)) process.exit(1);
+          }
+          if (type !== 'debug') {
+            if ((type === 'experimental') !== (version.split('.').length === 4)) process.exit(1);
+            if (String(verify_only) !== 'true' &&
+                (!title?.trim() || title.length > 120 || /[\r\n\0]/.test(title) || !description?.trim() || description.length > 10000)) process.exit(1);
+          }
+          JS
       - name: Fetch private source
         shell: bash
         env:
@@ -55,6 +97,22 @@ jobs:
             --depth 1 --single-branch --no-tags --branch main \
             git@github.com:Pashamin/Crystal-Source.git "$temp/source"
 
+      - name: Set version in temporary checkout
+        working-directory: ${{ runner.temp }}/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const fs = require('fs');
+          const pkg = require('./package.json');
+          if (process.env.VERSION) {
+            const [a,b,c,build = 0] = process.env.VERSION.split('.');
+            pkg.version = [a,b,c].join('.');
+            pkg.crystalBuild = Number(build);
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
+          }
+          JS
+
       - name: Install dependencies
         shell: bash
         working-directory: ${{ runner.temp }}/source
@@ -72,7 +130,19 @@ jobs:
           cd "$RUNNER_TEMP/source"
           npm run android:sync
 
-      - name: Build and verify debug APK
+      - name: Restore Android Firebase configuration
+        if: runner.os == 'Linux' && inputs.type != 'debug'
+        working-directory: ${{ runner.temp }}/source
+        env:
+          CONFIG: ${{ secrets.CRYSTAL_GOOGLE_SERVICES_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$CONFIG"
+          printf %s "$CONFIG" | base64 -d > android/app/google-services.json
+          test -s android/app/google-services.json
+
+      - name: Build Android
+        id: android
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -80,11 +150,42 @@ jobs:
           exec >/dev/null 2>&1
           cd "$RUNNER_TEMP/source/android"
           export JAVA_HOME="$JAVA_HOME_21_X64"
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$BUILD_TYPE" != debug ]]; then
+            bash gradlew --no-daemon --no-build-cache :app:assembleRelease
+            exit 0
+          fi
           bash gradlew --no-daemon --no-build-cache :app:assembleDebug
           apk=app/build/outputs/apk/debug/app-debug.apk
           test -s "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
           "$signer" verify "$apk"
+
+      - name: Sign and verify release APK
+        if: runner.os == 'Linux' && inputs.type != 'debug'
+        shell: bash
+        env:
+          STORE: ${{ secrets.CRYSTAL_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.CRYSTAL_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.CRYSTAL_KEY_PASSWORD }}
+          ALIAS: ${{ secrets.CRYSTAL_KEY_ALIAS }}
+          EXPECTED: ${{ vars.CRYSTAL_CERT_SHA256 }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          exec >/dev/null 2>&1
+          [[ "$EXPECTED" =~ ^[0-9a-fA-F]{64}$ ]]
+          key=$(mktemp)
+          trap 'rm -f -- "$key"' EXIT
+          printf %s "$STORE" | base64 -d > "$key"
+          unset STORE
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          apk="Crystal-$VERSION.apk"
+          "$signer" sign --ks "$key" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS \
+            --out "$apk" "$RUNNER_TEMP/source/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          actual=$("$signer" verify --print-certs "$apk" | awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          [[ "${actual,,}" == "${EXPECTED,,}" ]]
 
       - name: Build Windows x64 installer
         if: runner.os == 'Windows'
@@ -96,6 +197,7 @@ jobs:
           npm exec --offline -- tauri build --bundles nsis
 
       - name: Verify Windows installer
+        id: windows
         if: runner.os == 'Windows'
         working-directory: ${{ runner.temp }}/source
         shell: bash
@@ -107,3 +209,47 @@ jobs:
           [[ ${#installers[@]} == 1 ]]
           test -s "${installers[0]}"
           [[ "$(head -c 2 "${installers[0]}")" == MZ ]]
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$BUILD_TYPE" != debug ]]; then
+            cp "${installers[0]}" "$GITHUB_WORKSPACE/Crystal-$VERSION-Setup.exe"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.type != 'debug' && !inputs.verify_only
+        with:
+          name: client-${{ runner.os }}
+          path: Crystal-${{ inputs.version }}${{ runner.os == 'Linux' && '.apk' || '-Setup.exe' }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: check
+    if: inputs.type != 'debug' && !inputs.verify_only
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: client-*
+          merge-multiple: true
+      - name: Publish both clients together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Pashamin/Crystal
+          VERSION: ${{ inputs.version }}
+          BUILD_TYPE: ${{ inputs.type }}
+          TITLE: ${{ inputs.title }}
+          NOTES: ${{ inputs.description }}
+          ANDROID: ${{ needs.check.outputs.android_source }}
+          WINDOWS: ${{ needs.check.outputs.windows_source }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ANDROID" && "$ANDROID" == "$WINDOWS" ]]
+          test -s "Crystal-$VERSION.apk"
+          test -s "Crystal-$VERSION-Setup.exe"
+          flags=()
+          if [[ "$BUILD_TYPE" == experimental ]]; then flags+=(--prerelease); fi
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" "Crystal-$VERSION.apk" "Crystal-$VERSION-Setup.exe" \
+            --target "$GITHUB_SHA" --title="$TITLE" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
