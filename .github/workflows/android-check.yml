@@ -174,17 +174,30 @@ jobs:
           set +x
           set -euo pipefail
           umask 077
-          exec >/dev/null 2>&1
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          stage=configuration
+          trap 'echo "::error::Release verification failed at $stage"' ERR
           [[ "$EXPECTED" =~ ^[0-9a-fA-F]{64}$ ]]
           key=$(mktemp)
           trap 'rm -f -- "$key"' EXIT
-          printf %s "$STORE" | base64 -d > "$key"
+          stage=keystore
+          printf %s "$STORE" | base64 -d > "$key" 2>/dev/null
           unset STORE
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
           apk="Crystal-$VERSION.apk"
+          stage=unsigned-apk
+          unsigned="$RUNNER_TEMP/source/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -s "$unsigned"
+          stage=signing
           "$signer" sign --ks "$key" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS \
-            --out "$apk" "$RUNNER_TEMP/source/android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          actual=$("$signer" verify --print-certs "$apk" | awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+            --out "$apk" "$unsigned" >/dev/null 2>&1
+          unset STORE_PASS KEY_PASS ALIAS
+          stage=verification
+          certs=$("$signer" verify --print-certs "$apk" 2>/dev/null)
+          stage=certificate-format
+          actual=$(awk '/^([Vv][0-9.]+ )?Signer( #[0-9]+)?:? certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$certs" | sort -u)
+          [[ "$actual" =~ ^[0-9a-f]{64}$ ]]
+          stage=certificate-match
           [[ "${actual,,}" == "${EXPECTED,,}" ]]
 
       - name: Build Windows x64 installer
