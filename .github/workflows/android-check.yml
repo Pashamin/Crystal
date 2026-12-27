@@ -204,10 +204,26 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: ${{ runner.temp }}/source
         shell: bash
+        env:
+          VITE_DESKTOP_GOOGLE_CLIENT_ID: ${{ secrets.CRYSTAL_DESKTOP_GOOGLE_CLIENT_ID }}
+          VITE_DESKTOP_GOOGLE_CLIENT_SECRET: ${{ secrets.CRYSTAL_DESKTOP_GOOGLE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
+          if [[ "$BUILD_TYPE" != debug ]]; then
+            test -n "$VITE_DESKTOP_GOOGLE_CLIENT_ID"
+            test -n "$VITE_DESKTOP_GOOGLE_CLIENT_SECRET"
+          fi
           exec >/dev/null 2>&1
           npm exec --offline -- tauri build --bundles nsis
+          if [[ "$BUILD_TYPE" != debug ]]; then
+            node <<'JS'
+          const fs = require('fs');
+          const assets = fs.readdirSync('dist/assets').filter(name => name.endsWith('.js'));
+          for (const value of [process.env.VITE_DESKTOP_GOOGLE_CLIENT_ID, process.env.VITE_DESKTOP_GOOGLE_CLIENT_SECRET]) {
+            if (!assets.some(name => fs.readFileSync('dist/assets/' + name, 'utf8').includes(value))) process.exit(1);
+          }
+          JS
+          fi
 
       - name: Verify Windows installer
         id: windows
